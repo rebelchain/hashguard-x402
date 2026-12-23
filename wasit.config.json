@@ -14,7 +14,7 @@
       "network": "stellar:testnet",
       "operatedByMe": true,
       "pinned": {
-        "payTo": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+        "payTo": "GDYZKGB5LGWCDIG6LM5SNH6MFPLVBEIZYGTQ7RUJ23UT25IR3QPDDUSB",
         "asset": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA"
       }
     },
@@ -25,25 +25,27 @@
       "rpcUrl": "https://mainnet.sorobanrpc.com",
       "maxRunUsd": 1,
       "pinned": {
-        "payTo": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+        "payTo": "GBNLBWPUJAZIVZN4EOSCVPAB53Z5CWQPGR526MUPPAULSREM7ZUM7GQT",
         "asset": "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75"
       }
     }
   },
   "endpoints": [
     {
-      "name": "paid",
+      "name": "buy",
       "protocol": "x402",
-      "path": "/paid",
+      "path": "/buy",
       "method": "POST",
       "body": {
-        "topic": "stellar"
+        "listingId": "prompt-soroban-audit-checklist",
+        "expectedSha256": "72b6d13c37616c54d1fbf7d9d5502c19a56719a8d1efe4664464fcefd8859f86"
       },
       "reject": {
         "body": {
-          "note": "no topic here"
+          "listingId": "prompt-soroban-audit-checklist",
+          "expectedSha256": "0000000000000000000000000000000000000000000000000000000000000000"
         },
-        "note": "a body without topic must be refused"
+        "note": "a mismatched expectedSha256 must be refused with HTTP 422 before settlement"
       }
     }
   ]
