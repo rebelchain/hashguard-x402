@@ -60,14 +60,14 @@ Run the guarded testnet buyer agent against a local seller (requires testnet-onl
 node src/buyer-agent.mjs --base-url http://127.0.0.1:4413
 ```
 
-Run adversarial fault checks against `wasit serve` fault modes (for example `overcharge`, `wrong-network`, `wrong-asset`, `unsettled`, `wrong-settlement`, or `timeout`):
+Run adversarial fault checks against `wasit serve` fault modes (`malformed-header`, `wrong-network`, `overprice`, `v1-challenge`, `no-settle`, and `wrong-settlement`):
 
 ```sh
-# Terminal 1: start a fault-injecting mock seller
-npx -y @wasit-dev/cli@0.8.0 serve --mode wrong-settlement --amount 10000 --settlement-tx <old_tx>
+# Terminal 1: start a fault-injecting mock seller (default port 4020)
+npx -y @wasit-dev/cli@0.8.0 serve --mode wrong-settlement --pay-to GDYZKGB5LGWCDIG6LM5SNH6MFPLVBEIZYGTQ7RUJ23UT25IR3QPDDUSB --amount 10000 --settlement-tx <old_tx>
 
 # Terminal 2: point buyer-agent at the mock endpoint (expected: exit 1)
-node src/buyer-agent.mjs --url http://127.0.0.1:<port>/paid
+node src/buyer-agent.mjs --url http://127.0.0.1:4020/buy
 ```
 
 ## Verification evidence
@@ -80,6 +80,8 @@ node src/buyer-agent.mjs --url http://127.0.0.1:<port>/paid
 | Push `main` CI (Wasit mainnet read-only `X402-01`..`X402-05`) | PASS | [CI job 158840634913](https://github.com/rebelchain/hashguard-x402/actions/runs/51406910365/job/158840634913) |
 | Live testnet `X402-06` settlement tx | Settled ($0.01 USDC) | [121c8484...](https://stellar.expert/explorer/testnet/tx/121c8484c89f802dea5318ced0e2e6818296b3a1daa6c5f2f389dbbb69add992) |
 | Live hardened buyer agent testnet tx | Settled ($0.01 USDC) | [ffee5db7...](https://stellar.expert/explorer/testnet/tx/ffee5db7e545d5cf89b6bbc1d9f9d48ccf749ba1b0394afe5ff707ee50c1050c) |
+| Wasit Report Issue | Submitted | [wasit-labs/wasit#113](https://github.com/wasit-labs/wasit/issues/113) |
+| UX Session Recording | Public (no login, zero keys) | [YouTube](https://youtu.be/Bc_HTJp_qyc) |
 
 ## Adversarial experimentation
 
