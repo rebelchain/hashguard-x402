@@ -22,13 +22,16 @@ test("no file holds a secret-shaped value", () => {
   };
   walk(root);
   assert.ok(files.length > 5);
-  // A transaction hash in a link to a public explorer is public; any other 64-hex value could be a key.
-  const explorerTx = /https:\/\/stellar\.expert\/explorer\/(?:public|testnet)\/tx\/[0-9a-f]{64}\b/g;
+  // A transaction hash in a link to a public explorer inside README.md is public; any other 64-hex value could be a key.
+  const explorerTx = /https:\/\/stellar\.expert\/explorer\/(?:testnet|public)\/tx\/[0-9a-f]{64}\b/g;
   // Public content-hash commitments configured for Wasit endpoint checks in wasit.config.json.
   const wasitExpectedSha256 = /"expectedSha256"\s*:\s*"[0-9a-f]{64}"/g;
   for (const file of files) {
     const rel = path.relative(root, file);
-    let text = fs.readFileSync(file, "utf8").replace(explorerTx, "");
+    let text = fs.readFileSync(file, "utf8");
+    if (rel === "README.md") {
+      text = text.replace(explorerTx, "");
+    }
     if (rel === "wasit.config.json") {
       text = text.replace(wasitExpectedSha256, '"expectedSha256": ""');
     }
