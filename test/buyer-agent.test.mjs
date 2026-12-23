@@ -2,7 +2,7 @@
 // Zero live network calls, zero 64-char hex literals, and zero Stellar secret literals.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Keypair } from "@stellar/stellar-sdk";
+import { Address, Keypair, StrKey, nativeToScVal, xdr } from "@stellar/stellar-sdk";
 import { USDC_TESTNET_ADDRESS, USDC_PUBNET_ADDRESS, STELLAR_TESTNET_CAIP2, STELLAR_PUBNET_CAIP2 } from "@x402/stellar";
 import { computeSha256 } from "../src/catalog.mjs";
 import {
@@ -14,11 +14,96 @@ import {
   verifySettlement,
 } from "../src/buyer-agent.mjs";
 
-const SYNTHETIC_SECRET = `S${"A".repeat(55)}`;
+const SYNTHETIC_KEYPAIR = Keypair.random();
+const SYNTHETIC_SECRET = SYNTHETIC_KEYPAIR.secret();
+const SYNTHETIC_PAYER = SYNTHETIC_KEYPAIR.publicKey();
 const SYNTHETIC_TX = "a".repeat(64);
 const SAMPLE_CONTENT = "# Deterministic checklist\n- Check auth\n- Check TTL\n";
 const SAMPLE_SHA256 = computeSha256(SAMPLE_CONTENT);
 const SAMPLE_PAY_TO = Keypair.random().publicKey();
+const SAMPLE_MIN_LEDGER = 1000;
+
+function makeTransferMetaXdr({
+  version = 3,
+  asset = USDC_TESTNET_ADDRESS,
+  from = SYNTHETIC_PAYER,
+  to = SAMPLE_PAY_TO,
+  amount = 100000n,
+  symbol = "transfer",
+  includeEvent = true,
+} = {}) {
+  const events = includeEvent
+    ? [
+        new xdr.ContractEvent({
+          ext: new xdr.ExtensionPoint(0),
+          contractId: StrKey.decodeContract(asset),
+          type: xdr.ContractEventType.contract(),
+          body: new xdr.ContractEventBody(
+            0,
+            new xdr.ContractEventV0({
+              topics: [
+                nativeToScVal(symbol, { type: "symbol" }),
+                Address.fromString(from).toScVal(),
+                Address.fromString(to).toScVal(),
+              ],
+              data: nativeToScVal(amount, { type: "i128" }),
+            }),
+          ),
+        }),
+      ]
+    : [];
+
+  const meta =
+    version === 4
+      ? new xdr.TransactionMeta(
+          4,
+          new xdr.TransactionMetaV4({
+            ext: new xdr.ExtensionPoint(0),
+            txChangesBefore: [],
+            operations: [
+              new xdr.OperationMetaV2({
+                ext: new xdr.ExtensionPoint(0),
+                changes: [],
+                events,
+              }),
+            ],
+            txChangesAfter: [],
+            sorobanMeta: null,
+            events: [],
+            diagnosticEvents: [],
+          }),
+        )
+      : new xdr.TransactionMeta(
+          3,
+          new xdr.TransactionMetaV3({
+            ext: new xdr.ExtensionPoint(0),
+            txChangesBefore: [],
+            operations: [],
+            txChangesAfter: [],
+            sorobanMeta: new xdr.SorobanTransactionMeta({
+              ext: new xdr.SorobanTransactionMetaExt(0),
+              events,
+              returnValue: xdr.ScVal.scvVoid(),
+              diagnosticEvents: [],
+            }),
+          }),
+        );
+
+  return meta.toXDR("base64");
+}
+
+function defaultSettlementOpts(overrides = {}) {
+  return {
+    rpcUrl: "https://rpc.local",
+    minLedger: SAMPLE_MIN_LEDGER,
+    expectedAsset: USDC_TESTNET_ADDRESS,
+    expectedPayer: SYNTHETIC_PAYER,
+    expectedPayTo: SAMPLE_PAY_TO,
+    expectedAmount: 100000n,
+    sleepImpl: async () => {},
+    ...overrides,
+  };
+}
 
 function b64Json(obj) {
   return Buffer.from(JSON.stringify(obj), "utf8").toString("base64");
@@ -160,9 +245,20 @@ test("happy path (--base-url mode): /listings -> 402 -> signed 200 -> RPC SUCCES
       );
     }
     if (url === "https://rpc.local") {
+      const rpcReq = JSON.parse(init.body);
+      if (rpcReq.method === "getLatestLedger") {
+        return jsonResponse(200, { jsonrpc: "2.0", id: rpcReq.id, result: { sequence: SAMPLE_MIN_LEDGER } });
+      }
       rpcPolls += 1;
-      const status = rpcPolls === 1 ? "NOT_FOUND" : "SUCCESS";
-      return jsonResponse(200, { jsonrpc: "2.0", id: rpcPolls, result: { status } });
+      const result =
+        rpcPolls === 1
+          ? { status: "NOT_FOUND" }
+          : {
+              status: "SUCCESS",
+              ledger: SAMPLE_MIN_LEDGER + 1,
+              resultMetaXdr: makeTransferMetaXdr({ version: 3 }),
+            };
+      return jsonResponse(200, { jsonrpc: "2.0", id: rpcPolls, result });
     }
     throw new Error(`Unexpected URL: ${url}`);
   };
@@ -214,7 +310,19 @@ test("happy path (--url direct mode): skips /listings, pays, verifies RPC SUCCES
       );
     }
     if (url === "https://rpc.local") {
-      return jsonResponse(200, { jsonrpc: "2.0", id: 1, result: { status: "SUCCESS" } });
+      const rpcReq = JSON.parse(init.body);
+      if (rpcReq.method === "getLatestLedger") {
+        return jsonResponse(200, { jsonrpc: "2.0", id: rpcReq.id, result: { sequence: SAMPLE_MIN_LEDGER } });
+      }
+      return jsonResponse(200, {
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          status: "SUCCESS",
+          ledger: SAMPLE_MIN_LEDGER,
+          resultMetaXdr: makeTransferMetaXdr({ version: 4 }),
+        },
+      });
     }
     throw new Error(`Unexpected URL: ${url}`);
   };
@@ -388,6 +496,9 @@ test("validateChallenge rejects valid base64 that decodes to non-JSON", () => {
 
 test("no-settle: HTTP 200 without PAYMENT-RESPONSE header is rejected", async () => {
   const fetchImpl = async (url, init = {}) => {
+    if (url === "https://rpc.local") {
+      return jsonResponse(200, { jsonrpc: "2.0", id: 1, result: { sequence: SAMPLE_MIN_LEDGER } });
+    }
     if (!init.headers?.["payment-signature"]) {
       return jsonResponse(402, {}, { "payment-required": b64Json(makeChallenge()) });
     }
@@ -398,6 +509,7 @@ test("no-settle: HTTP 200 without PAYMENT-RESPONSE header is rejected", async ()
     () =>
       runBuyerAgent({
         url: "http://seller.local/buy",
+        rpcUrl: "https://rpc.local",
         fetchImpl,
         env: { STELLAR_PRIVATE_KEY: SYNTHETIC_SECRET },
         signPayment: async () => "SIGNED_PAYLOAD",
@@ -409,17 +521,28 @@ test("no-settle: HTTP 200 without PAYMENT-RESPONSE header is rejected", async ()
 
 test("malformed PAYMENT-RESPONSE or non-64-hex transaction is rejected", async () => {
   await assert.rejects(
-    () => verifySettlement("!!!bad-base64!!!", { fetchImpl: async () => { throw new Error("no rpc"); } }),
+    () =>
+      verifySettlement(
+        "!!!bad-base64!!!",
+        defaultSettlementOpts({
+          fetchImpl: async () => {
+            throw new Error("no rpc");
+          },
+        }),
+      ),
     /answer has no PAYMENT-RESPONSE header \(payment was not settled\)/,
   );
 
   await assert.rejects(
     () =>
-      verifySettlement(b64Json({ success: true, transaction: "short-hash" }), {
-        fetchImpl: async () => {
-          throw new Error("no rpc");
-        },
-      }),
+      verifySettlement(
+        b64Json({ success: true, transaction: "short-hash" }),
+        defaultSettlementOpts({
+          fetchImpl: async () => {
+            throw new Error("no rpc");
+          },
+        }),
+      ),
     /64-char lowercase hex hash/i,
   );
 });
@@ -430,16 +553,17 @@ test("wrong-settlement: Soroban RPC NOT_FOUND and FAILED both reject", async () 
   let notFoundPolls = 0;
   await assert.rejects(
     () =>
-      verifySettlement(header, {
-        rpcUrl: "https://rpc.local",
-        maxPolls: 3,
-        pollIntervalMs: 1,
-        sleepImpl: async () => {},
-        fetchImpl: async () => {
-          notFoundPolls += 1;
-          return jsonResponse(200, { jsonrpc: "2.0", id: notFoundPolls, result: { status: "NOT_FOUND" } });
-        },
-      }),
+      verifySettlement(
+        header,
+        defaultSettlementOpts({
+          maxPolls: 3,
+          pollIntervalMs: 1,
+          fetchImpl: async () => {
+            notFoundPolls += 1;
+            return jsonResponse(200, { jsonrpc: "2.0", id: notFoundPolls, result: { status: "NOT_FOUND" } });
+          },
+        }),
+      ),
     /NOT_FOUND/,
   );
   assert.equal(notFoundPolls, 3);
@@ -447,16 +571,17 @@ test("wrong-settlement: Soroban RPC NOT_FOUND and FAILED both reject", async () 
   let failedPolls = 0;
   await assert.rejects(
     () =>
-      verifySettlement(header, {
-        rpcUrl: "https://rpc.local",
-        maxPolls: 3,
-        pollIntervalMs: 1,
-        sleepImpl: async () => {},
-        fetchImpl: async () => {
-          failedPolls += 1;
-          return jsonResponse(200, { jsonrpc: "2.0", id: failedPolls, result: { status: "FAILED" } });
-        },
-      }),
+      verifySettlement(
+        header,
+        defaultSettlementOpts({
+          maxPolls: 3,
+          pollIntervalMs: 1,
+          fetchImpl: async () => {
+            failedPolls += 1;
+            return jsonResponse(200, { jsonrpc: "2.0", id: failedPolls, result: { status: "FAILED" } });
+          },
+        }),
+      ),
     /FAILED/,
   );
   assert.equal(failedPolls, 1);
@@ -484,7 +609,19 @@ test("post-settlement body tamper: valid RPC SUCCESS but mismatched content SHA-
       );
     }
     if (url === "https://rpc.local") {
-      return jsonResponse(200, { jsonrpc: "2.0", id: 1, result: { status: "SUCCESS" } });
+      const rpcReq = JSON.parse(init.body);
+      if (rpcReq.method === "getLatestLedger") {
+        return jsonResponse(200, { jsonrpc: "2.0", id: rpcReq.id, result: { sequence: SAMPLE_MIN_LEDGER } });
+      }
+      return jsonResponse(200, {
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          status: "SUCCESS",
+          ledger: SAMPLE_MIN_LEDGER + 2,
+          resultMetaXdr: makeTransferMetaXdr({ version: 3 }),
+        },
+      });
     }
     throw new Error(`Unexpected URL: ${url}`);
   };
@@ -500,6 +637,151 @@ test("post-settlement body tamper: valid RPC SUCCESS but mismatched content SHA-
         sleepImpl: async () => {},
       }),
     /SHA-256 does not match expectedSha256/i,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 4b. Adversarial settlement replay & XDR transfer event verification
+// ---------------------------------------------------------------------------
+
+test("adversarial replay: rejects historical SUCCESS tx whose ledger < minLedger", async () => {
+  const header = b64Json({ success: true, transaction: SYNTHETIC_TX, network: STELLAR_TESTNET_CAIP2 });
+  await assert.rejects(
+    () =>
+      verifySettlement(
+        header,
+        defaultSettlementOpts({
+          minLedger: SAMPLE_MIN_LEDGER,
+          fetchImpl: async () =>
+            jsonResponse(200, {
+              jsonrpc: "2.0",
+              id: 1,
+              result: {
+                status: "SUCCESS",
+                ledger: SAMPLE_MIN_LEDGER - 1,
+                resultMetaXdr: makeTransferMetaXdr({ version: 3 }),
+              },
+            }),
+        }),
+      ),
+    /predates payment attempt/i,
+  );
+});
+
+test("adversarial replay: rejects SUCCESS tx with mismatched transfer amount (wasit serve --settlement-tx attack)", async () => {
+  const header = b64Json({ success: true, transaction: SYNTHETIC_TX, network: STELLAR_TESTNET_CAIP2 });
+  await assert.rejects(
+    () =>
+      verifySettlement(
+        header,
+        defaultSettlementOpts({
+          expectedAmount: 10000n,
+          fetchImpl: async () =>
+            jsonResponse(200, {
+              jsonrpc: "2.0",
+              id: 1,
+              result: {
+                status: "SUCCESS",
+                ledger: SAMPLE_MIN_LEDGER + 1,
+                resultMetaXdr: makeTransferMetaXdr({ version: 4, amount: 100000n }),
+              },
+            }),
+        }),
+      ),
+    /does not contain a matching transfer event/i,
+  );
+});
+
+test("adversarial replay: rejects SUCCESS tx with mismatched payTo, payer, or asset contract ID", async () => {
+  const header = b64Json({ success: true, transaction: SYNTHETIC_TX, network: STELLAR_TESTNET_CAIP2 });
+  const otherAccount = Keypair.random().publicKey();
+
+  const mismatches = [
+    ["mismatched payTo", makeTransferMetaXdr({ version: 3, to: otherAccount })],
+    ["mismatched payer", makeTransferMetaXdr({ version: 4, from: otherAccount })],
+    ["mismatched asset", makeTransferMetaXdr({ version: 3, asset: USDC_PUBNET_ADDRESS })],
+  ];
+
+  for (const [label, resultMetaXdr] of mismatches) {
+    await assert.rejects(
+      () =>
+        verifySettlement(
+          header,
+          defaultSettlementOpts({
+            fetchImpl: async () =>
+              jsonResponse(200, {
+                jsonrpc: "2.0",
+                id: 1,
+                result: { status: "SUCCESS", ledger: SAMPLE_MIN_LEDGER + 1, resultMetaXdr },
+              }),
+          }),
+        ),
+      /does not contain a matching transfer event/i,
+      label,
+    );
+  }
+});
+
+test("adversarial replay: rejects SUCCESS tx missing resultMetaXdr or lacking matching transfer event", async () => {
+  const header = b64Json({ success: true, transaction: SYNTHETIC_TX, network: STELLAR_TESTNET_CAIP2 });
+
+  // Missing resultMetaXdr
+  await assert.rejects(
+    () =>
+      verifySettlement(
+        header,
+        defaultSettlementOpts({
+          fetchImpl: async () =>
+            jsonResponse(200, {
+              jsonrpc: "2.0",
+              id: 1,
+              result: { status: "SUCCESS", ledger: SAMPLE_MIN_LEDGER + 1 },
+            }),
+        }),
+      ),
+    /missing resultMetaXdr/i,
+  );
+
+  // Empty events array
+  await assert.rejects(
+    () =>
+      verifySettlement(
+        header,
+        defaultSettlementOpts({
+          fetchImpl: async () =>
+            jsonResponse(200, {
+              jsonrpc: "2.0",
+              id: 1,
+              result: {
+                status: "SUCCESS",
+                ledger: SAMPLE_MIN_LEDGER + 1,
+                resultMetaXdr: makeTransferMetaXdr({ version: 4, includeEvent: false }),
+              },
+            }),
+        }),
+      ),
+    /does not contain a matching transfer event/i,
+  );
+
+  // Non-transfer event symbol
+  await assert.rejects(
+    () =>
+      verifySettlement(
+        header,
+        defaultSettlementOpts({
+          fetchImpl: async () =>
+            jsonResponse(200, {
+              jsonrpc: "2.0",
+              id: 1,
+              result: {
+                status: "SUCCESS",
+                ledger: SAMPLE_MIN_LEDGER + 1,
+                resultMetaXdr: makeTransferMetaXdr({ version: 3, symbol: "mint" }),
+              },
+            }),
+        }),
+      ),
+    /does not contain a matching transfer event/i,
   );
 });
 
@@ -544,14 +826,16 @@ test("network and RPC timeouts abort cleanly without hanging", async () => {
   const header = b64Json({ success: true, transaction: SYNTHETIC_TX, network: STELLAR_TESTNET_CAIP2 });
   await assert.rejects(
     () =>
-      verifySettlement(header, {
-        rpcUrl: "https://rpc.local",
-        timeoutMs: 50,
-        fetchImpl: async (_url, init) => {
-          assert.ok(init.signal instanceof AbortSignal);
-          throw makeTimeoutError();
-        },
-      }),
+      verifySettlement(
+        header,
+        defaultSettlementOpts({
+          timeoutMs: 50,
+          fetchImpl: async (_url, init) => {
+            assert.ok(init.signal instanceof AbortSignal);
+            throw makeTimeoutError();
+          },
+        }),
+      ),
     /timeout/i,
   );
 });

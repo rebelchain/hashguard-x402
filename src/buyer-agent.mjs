@@ -4,6 +4,7 @@
 // then verifies PAYMENT-RESPONSE, on-chain Soroban settlement, and delivered SHA-256 content hash.
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { Keypair, StrKey, scValToNative, xdr } from "@stellar/stellar-sdk";
 import { encodePaymentSignatureHeader } from "@x402/core/http";
 import {
   DEFAULT_TESTNET_RPC_URL,
@@ -270,10 +271,135 @@ function defaultSleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function fetchLatestLedger({ rpcUrl, timeoutMs, fetchImpl }) {
+  const rpcRes = await fetchImpl(rpcUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "getLatestLedger",
+    }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  if (!rpcRes.ok) {
+    throw new Error(`Soroban RPC getLatestLedger HTTP ${rpcRes.status}`);
+  }
+
+  const rpcBody = await rpcRes.json();
+  if (rpcBody?.error) {
+    throw new Error(`Soroban RPC getLatestLedger error: ${rpcBody.error.message ?? JSON.stringify(rpcBody.error)}`);
+  }
+
+  const sequence = rpcBody?.result?.sequence;
+  if (!Number.isInteger(sequence) || sequence <= 0) {
+    throw new Error(`Soroban RPC getLatestLedger returned invalid sequence: ${String(sequence)}`);
+  }
+  return sequence;
+}
+
+function extractContractEvents(resultMetaXdr) {
+  let meta;
+  try {
+    meta = xdr.TransactionMeta.fromXDR(resultMetaXdr, "base64");
+  } catch {
+    throw new Error("failed to decode resultMetaXdr from settlement tx");
+  }
+
+  const version = meta.switch();
+  if (version === 3) {
+    const sorobanMeta = meta.v3().sorobanMeta();
+    return sorobanMeta ? sorobanMeta.events() : [];
+  }
+  if (version === 4) {
+    const v4 = meta.v4();
+    const events = [];
+    for (const op of v4.operations() ?? []) {
+      if (typeof op.events === "function") {
+        events.push(...(op.events() ?? []));
+      }
+    }
+    for (const txEvent of v4.events() ?? []) {
+      if (typeof txEvent.event === "function") {
+        events.push(txEvent.event());
+      } else {
+        events.push(txEvent);
+      }
+    }
+    return events;
+  }
+  return [];
+}
+
+function hasMatchingTransferEvent(events, { expectedAsset, expectedPayer, expectedPayTo, expectedAmount }) {
+  for (const event of events) {
+    if (event?.type?.()?.name !== "contract") continue;
+
+    const contractIdBuf = event.contractId?.();
+    if (!contractIdBuf) continue;
+
+    let contractId;
+    try {
+      contractId = StrKey.encodeContract(contractIdBuf);
+    } catch {
+      continue;
+    }
+    if (contractId !== expectedAsset) continue;
+
+    const body = event.body?.();
+    if (!body || body.switch?.() !== 0) continue;
+
+    const v0 = body.v0();
+    const topics = v0.topics?.() ?? [];
+    if (topics.length < 3) continue;
+
+    let topic0, from, to, rawData;
+    try {
+      topic0 = scValToNative(topics[0]);
+      from = scValToNative(topics[1]);
+      to = scValToNative(topics[2]);
+      rawData = scValToNative(v0.data());
+    } catch {
+      continue;
+    }
+
+    if (topic0 !== "transfer") continue;
+    if (from !== expectedPayer) continue;
+    if (to !== expectedPayTo) continue;
+
+    const eventAmount =
+      typeof rawData === "bigint"
+        ? rawData
+        : rawData && typeof rawData === "object" && typeof rawData.amount === "bigint"
+          ? rawData.amount
+          : null;
+
+    if (eventAmount === expectedAmount) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Decode PAYMENT-RESPONSE and poll Soroban RPC getTransaction until terminal status.
+ * Decode PAYMENT-RESPONSE, poll Soroban RPC getTransaction until terminal status,
+ * verify ledger recency (tx.ledger >= minLedger), and verify an on-chain SAC transfer event
+ * in resultMetaXdr matching asset, payer, payTo, and amount.
  * @param {string | null} paymentResponseHeader
- * @param {{ rpcUrl?: string, timeoutMs?: number, fetchImpl?: typeof fetch, sleepImpl?: (ms: number) => Promise<void>, maxPolls?: number, pollIntervalMs?: number }} [options]
+ * @param {{
+ *   rpcUrl?: string,
+ *   timeoutMs?: number,
+ *   fetchImpl?: typeof fetch,
+ *   sleepImpl?: (ms: number) => Promise<void>,
+ *   maxPolls?: number,
+ *   pollIntervalMs?: number,
+ *   minLedger: number,
+ *   expectedAsset?: string,
+ *   expectedPayer: string,
+ *   expectedPayTo: string,
+ *   expectedAmount: bigint | string,
+ * }} options
  */
 export async function verifySettlement(paymentResponseHeader, options = {}) {
   const {
@@ -283,6 +409,11 @@ export async function verifySettlement(paymentResponseHeader, options = {}) {
     sleepImpl = defaultSleep,
     maxPolls = DEFAULT_POLL_ATTEMPTS,
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
+    minLedger,
+    expectedAsset = USDC_TESTNET_ADDRESS,
+    expectedPayer,
+    expectedPayTo,
+    expectedAmount,
   } = options;
 
   if (typeof paymentResponseHeader !== "string" || paymentResponseHeader.trim().length === 0) {
@@ -303,6 +434,25 @@ export async function verifySettlement(paymentResponseHeader, options = {}) {
   const transaction = decoded.transaction;
   if (typeof transaction !== "string" || !SHA256_HEX_RE.test(transaction)) {
     throw new Error("PAYMENT-RESPONSE transaction must be a 64-char lowercase hex hash");
+  }
+
+  if (!Number.isInteger(minLedger) || minLedger <= 0) {
+    throw new Error("verifySettlement requires a positive integer minLedger");
+  }
+  if (typeof expectedPayer !== "string" || !STELLAR_PUBLIC_KEY_RE.test(expectedPayer)) {
+    throw new Error("verifySettlement requires a valid expectedPayer public key");
+  }
+  if (typeof expectedPayTo !== "string" || !STELLAR_PUBLIC_KEY_RE.test(expectedPayTo)) {
+    throw new Error("verifySettlement requires a valid expectedPayTo public key");
+  }
+  const expectedAmountBigInt =
+    typeof expectedAmount === "bigint"
+      ? expectedAmount
+      : typeof expectedAmount === "string" && /^\d+$/.test(expectedAmount)
+        ? BigInt(expectedAmount)
+        : 0n;
+  if (expectedAmountBigInt <= 0n) {
+    throw new Error("verifySettlement requires a positive expectedAmount");
   }
 
   for (let attempt = 1; attempt <= maxPolls; attempt += 1) {
@@ -329,7 +479,30 @@ export async function verifySettlement(paymentResponseHeader, options = {}) {
 
     const status = rpcBody?.result?.status;
     if (status === "SUCCESS") {
-      return { transaction, status, paymentResponse: decoded, rpcResult: rpcBody.result };
+      const txLedger = rpcBody.result.ledger;
+      if (!Number.isInteger(txLedger) || txLedger < minLedger) {
+        throw new Error(
+          `settlement transaction ledger ${String(txLedger)} predates payment attempt (minLedger=${minLedger})`,
+        );
+      }
+
+      const resultMetaXdr = rpcBody.result.resultMetaXdr;
+      if (typeof resultMetaXdr !== "string" || resultMetaXdr.trim().length === 0) {
+        throw new Error("on-chain settlement tx is missing resultMetaXdr");
+      }
+
+      const events = extractContractEvents(resultMetaXdr);
+      const matched = hasMatchingTransferEvent(events, {
+        expectedAsset,
+        expectedPayer,
+        expectedPayTo,
+        expectedAmount: expectedAmountBigInt,
+      });
+      if (!matched) {
+        throw new Error("on-chain settlement tx does not contain a matching transfer event");
+      }
+
+      return { transaction, status, ledger: txLedger, paymentResponse: decoded, rpcResult: rpcBody.result };
     }
     if (status === "FAILED") {
       throw new Error(`On-chain transaction ${transaction} FAILED`);
@@ -377,6 +550,7 @@ export async function runBuyerAgent(config = {}) {
     sleepImpl = defaultSleep,
     maxPolls = DEFAULT_POLL_ATTEMPTS,
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
+    minLedger: explicitMinLedger,
   } = config;
 
   const maxAmountBaseUnits = usdToBaseUnits(maxUsd);
@@ -451,8 +625,20 @@ export async function runBuyerAgent(config = {}) {
   if (typeof privateKey !== "string" || !STELLAR_SECRET_KEY_RE.test(privateKey)) {
     throw new Error("STELLAR_PRIVATE_KEY must be set to a valid Stellar secret key (S + 55 base32 chars)");
   }
+  let expectedPayer;
+  try {
+    expectedPayer = Keypair.fromSecret(privateKey).publicKey();
+  } catch {
+    throw new Error("STELLAR_PRIVATE_KEY failed Stellar StrKey checksum validation");
+  }
 
-  // Step 4: Sign payment and retry POST with PAYMENT-SIGNATURE header.
+  // Step 4: Capture ledger recency bound BEFORE submitting the paid request.
+  const minLedger =
+    explicitMinLedger !== undefined
+      ? explicitMinLedger
+      : await fetchLatestLedger({ rpcUrl, timeoutMs, fetchImpl });
+
+  // Step 5: Sign payment and retry POST with PAYMENT-SIGNATURE header.
   const paymentSignatureHeader = await signPayment({
     privateKey,
     required,
@@ -474,7 +660,7 @@ export async function runBuyerAgent(config = {}) {
     throw new Error(`Paid POST ${targetUrl} failed with HTTP ${paidRes.status}`);
   }
 
-  // Step 5: Verify PAYMENT-RESPONSE and on-chain Soroban settlement.
+  // Step 6: Verify PAYMENT-RESPONSE, ledger recency, and on-chain SAC transfer event in resultMetaXdr.
   const paymentResponseHeader = paidRes.headers.get("payment-response");
   const settlement = await verifySettlement(paymentResponseHeader, {
     rpcUrl,
@@ -483,9 +669,14 @@ export async function runBuyerAgent(config = {}) {
     sleepImpl,
     maxPolls,
     pollIntervalMs,
+    minLedger,
+    expectedAsset: offer.asset,
+    expectedPayer,
+    expectedPayTo: offer.payTo,
+    expectedAmount: amount,
   });
 
-  // Step 6: Verify delivered content hash when expectedSha256 is known.
+  // Step 7: Verify delivered content hash when expectedSha256 is known.
   const paidBody = await paidRes.json();
   let contentVerified = false;
   let contentSha256 = null;
