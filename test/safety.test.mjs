@@ -24,10 +24,16 @@ test("no file holds a secret-shaped value", () => {
   assert.ok(files.length > 5);
   // A transaction hash in a link to a public explorer is public; any other 64-hex value could be a key.
   const explorerTx = /https:\/\/stellar\.expert\/explorer\/(?:public|testnet)\/tx\/[0-9a-f]{64}\b/g;
+  // Public content-hash commitments configured for Wasit endpoint checks in wasit.config.json.
+  const wasitExpectedSha256 = /"expectedSha256"\s*:\s*"[0-9a-f]{64}"/g;
   for (const file of files) {
-    const text = fs.readFileSync(file, "utf8").replace(explorerTx, "");
-    assert.doesNotMatch(text, /\bS[A-Z2-7]{55}\b/, `${path.relative(root, file)} has a Stellar secret key shape`);
-    assert.doesNotMatch(text, /\b[0-9a-f]{64}\b/, `${path.relative(root, file)} has a 64-hex value`);
+    const rel = path.relative(root, file);
+    let text = fs.readFileSync(file, "utf8").replace(explorerTx, "");
+    if (rel === "wasit.config.json") {
+      text = text.replace(wasitExpectedSha256, '"expectedSha256": ""');
+    }
+    assert.doesNotMatch(text, /\bS[A-Z2-7]{55}\b/, `${rel} has a Stellar secret key shape`);
+    assert.doesNotMatch(text, /\b[0-9a-f]{64}\b/, `${rel} has a 64-hex value`);
   }
 });
 
