@@ -28,6 +28,17 @@
         "payTo": "GBHIO6X6JZEJKKJFV5VBAJBBKGJJ4B7JTFIETCMQJ4VIRQIN3T4DER4U",
         "asset": "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75"
       }
+    },
+    "mainnet-deployed": {
+      "baseUrl": "https://hashguard-x402.vercel.app",
+      "network": "stellar:pubnet",
+      "operatedByMe": true,
+      "rpcUrl": "https://mainnet.sorobanrpc.com",
+      "maxRunUsd": 1,
+      "pinned": {
+        "payTo": "GBHIO6X6JZEJKKJFV5VBAJBBKGJJ4B7JTFIETCMQJ4VIRQIN3T4DER4U",
+        "asset": "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75"
+      }
     }
   },
   "endpoints": [
